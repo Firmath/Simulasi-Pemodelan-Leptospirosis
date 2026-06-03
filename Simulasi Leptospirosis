@@ -1,0 +1,595 @@
+"""
+Simulasi Numerik Model SSEIR-SI — Leptospirosis
+Referensi: Yaqin, Agustin, Artiono (SEPREN, 2025)
+
+Saya tulis ulang simulasi ini sebagai pelengkap laporan bedah artikel.
+Tujuannya bukan cuma memplot grafik, tapi benar-benar memverifikasi
+hasil analitik yang sudah dihitung di laporan — terutama R0 dan
+kestabilan titik kesetimbangan.
+
+Cara pakai:
+    pip install numpy scipy matplotlib
+    python simulasi_SSEIR_SI.py
+"""
+
+import numpy as np
+from scipy.integrate import solve_ivp
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+from matplotlib.widgets import Slider, Button
+from matplotlib.lines import Line2D
+
+# ---------------------------------------------------------------
+# Parameter model (dari Tabel 2 artikel acuan)
+# Catatan: Lambda_H dan Lambda_R satuannya ind/hari, jadi nilainya
+# memang besar — ini skala populasi kota, bukan perorangan.
+# ---------------------------------------------------------------
+PARAM_DASAR = {
+    'Lambda_H': 10451.0,   # laju rekrutmen manusia
+    'Lambda_R': 5000.0,    # laju rekrutmen tikus
+    'delta_C':  0.02,      # laju S_C → S_H (PHBS melemah)
+    'kappa':    1e-7,      # laju penularan dari I_R ke S_H
+    'beta_H':   0.05,      # laju E_H → I_H (inkubasi selesai)
+    'beta_R':   1e-4,      # laju penularan antar tikus
+    'gamma_H':  0.10,      # laju pemulihan I_H → R_H
+    'tau_H':    0.05,      # laju pemulihan spontan E_H → R_H
+    'nu_H':     0.118,     # laju kematian tambahan akibat leptospirosis
+    'theta_H':  0.05,      # laju R_H → S_C (kembali ber-PHBS)
+    'eta_H':    0.042,     # kematian alami manusia
+    'eta_R':    0.90,      # kematian alami tikus — parameter terpenting!
+}
+
+# Kondisi awal yang dipakai di laporan
+# Sengaja dibuat tidak terlalu dekat dengan E0 supaya dinamika transitnya kelihatan
+Y0 = [1000, 500, 50, 20, 10, 800, 30]
+# urutan: S_C, S_H, E_H, I_H, R_H, S_R, I_R
+
+T_MAX = 200  # hari
+
+
+# ---------------------------------------------------------------
+# Sistem ODE — ini inti dari semua yang ada di laporan
+# ---------------------------------------------------------------
+def model_sseir_si(t, y, p):
+    S_C, S_H, E_H, I_H, R_H, S_R, I_R = y
+
+    # Saya tulis sesuai persamaan (2.1)-(2.7) di laporan
+    dS_C = p['Lambda_H'] + p['theta_H']*R_H - (p['eta_H'] + p['delta_C'])*S_C
+    dS_H = p['delta_C']*S_C - (p['eta_H'] + p['kappa']*I_R)*S_H
+    dE_H = p['kappa']*I_R*S_H - (p['eta_H'] + p['beta_H'] + p['tau_H'])*E_H
+    dI_H = p['beta_H']*E_H - (p['nu_H'] + p['eta_H'] + p['gamma_H'])*I_H
+    dR_H = p['gamma_H']*I_H + p['tau_H']*E_H - (p['eta_H'] + p['theta_H'])*R_H
+    dS_R = p['Lambda_R'] - (p['eta_R'] + p['beta_R']*I_R)*S_R
+    dI_R = p['beta_R']*I_R*S_R - p['eta_R']*I_R
+
+    return [dS_C, dS_H, dE_H, dI_H, dR_H, dS_R, dI_R]
+
+
+# ---------------------------------------------------------------
+# Fungsi bantu untuk hasil analitik
+# ---------------------------------------------------------------
+def hitung_R0(p):
+    # Formula ini saya turunkan via NGM di laporan, Bagian 4
+    # R0 = beta_R * Lambda_R / eta_R^2
+    # Menariknya, sama sekali tidak ada parameter manusia di sini
+    return (p['beta_R'] * p['Lambda_R']) / p['eta_R']**2
+
+
+def titik_DFE(p):
+    """Komponen nonzero dari E0 (titik bebas penyakit)."""
+    a4 = p['eta_H'] + p['delta_C']
+    SC_star = p['Lambda_H'] / a4
+    SH_star = p['delta_C'] * p['Lambda_H'] / (a4 * p['eta_H'])
+    SR_star = p['Lambda_R'] / p['eta_R']
+    return SC_star, SH_star, SR_star
+
+
+def nilai_eigen_kritis(p):
+    """
+    λ7 = η_R(R0-1) — satu-satunya nilai eigen yang bisa berganti tanda.
+    Kalau ini negatif, semua nilai eigen negatif, dan E0 stabil asimtotik lokal.
+    """
+    R0 = hitung_R0(p)
+    return p['eta_R'] * (R0 - 1)
+
+
+def jalankan_ode(p, y0=None, t_max=T_MAX):
+    if y0 is None:
+        y0 = Y0
+    sol = solve_ivp(
+        model_sseir_si, [0, t_max], y0,
+        args=(p,), method='RK45',
+        dense_output=True,
+        rtol=1e-8, atol=1e-10,
+        max_step=0.5
+    )
+    t = np.linspace(0, t_max, 1000)
+    return t, sol.sol(t)
+
+
+# ---------------------------------------------------------------
+# BAGIAN 1: Simulasi Interaktif
+# ---------------------------------------------------------------
+plt.style.use('dark_background')
+fig = plt.figure(figsize=(17, 10), facecolor='#070d1e')
+fig.canvas.manager.set_window_title('Simulasi SSEIR-SI — Leptospirosis')
+
+gs = gridspec.GridSpec(1, 2, figure=fig,
+                       left=0.01, right=0.99,
+                       top=0.93, bottom=0.05,
+                       wspace=0.04, width_ratios=[1, 2.8])
+
+ax_kiri = fig.add_subplot(gs[0])
+ax_kiri.set_facecolor('#0b1428')
+ax_kiri.set_xticks([]); ax_kiri.set_yticks([])
+for sp in ax_kiri.spines.values():
+    sp.set_edgecolor('#1a2a45')
+
+gs_kanan = gridspec.GridSpecFromSubplotSpec(
+    3, 1, subplot_spec=gs[1], hspace=0.42, top=0.97, bottom=0.08
+)
+ax1 = fig.add_subplot(gs_kanan[0])  # E_H, I_H, R_H
+ax2 = fig.add_subplot(gs_kanan[1])  # S_R, I_R
+ax3 = fig.add_subplot(gs_kanan[2])  # S_C, S_H
+
+for ax in [ax1, ax2, ax3]:
+    ax.set_facecolor('#0d1a30')
+    ax.tick_params(colors='#5a7090', labelsize=8)
+    for sp in ax.spines.values():
+        sp.set_edgecolor('#1a2a45')
+    ax.grid(True, alpha=0.18, color='#1a2a45')
+
+# Warna tiap kompartemen — konsisten di semua panel
+WARNA = {
+    'S_C': '#38bdf8', 'S_H': '#fb923c',
+    'E_H': '#f59e0b', 'I_H': '#e74c3c',
+    'R_H': '#22c55e', 'S_R': '#a78bfa',
+    'I_R': '#ec4899',
+}
+
+# Slider — hanya untuk 6 parameter yang paling berpengaruh
+# (yang lain saya tetapkan sesuai artikel karena pengaruhnya kecil)
+X0, W, H = 0.025, 0.22, 0.018
+SLIDER_CONFIG = [
+    # (label, kunci, min, max, nilai_awal)
+    ('η_R  — kematian alami tikus',   'eta_R',   0.10, 1.50, 0.90),
+    ('β_R  — transmisi antar tikus',  'beta_R',  1e-5, 5e-4, 1e-4),
+    ('κ    — infeksi ke manusia',     'kappa',   1e-8, 1e-5, 1e-7),
+    ('δ_C  — laju keluar PHBS',       'delta_C', 0.005,0.15, 0.02),
+    ('β_H  — progresivitas E→I',      'beta_H',  0.01, 0.20, 0.05),
+    ('γ_H  — laju pemulihan',         'gamma_H', 0.01, 0.30, 0.10),
+]
+
+sliders = {}
+Y_AWAL = 0.78
+JARAK  = 0.095
+
+for i, (label, kunci, vmin, vmax, vinit) in enumerate(SLIDER_CONFIG):
+    y = Y_AWAL - i * JARAK
+    fig.text(X0, y + H + 0.005, label,
+             fontsize=8.5, color='#c0d0e8', fontweight='bold',
+             transform=fig.transFigure)
+    ax_sl = fig.add_axes([X0, y, W, H], facecolor='#0f1a30')
+    sl = Slider(ax_sl, '', vmin, vmax, valinit=vinit,
+                color='#1a6b9c', track_color='#0a1020',
+                handle_style={'facecolor':'#f5c842', 'edgecolor':'#f5c842', 'size': 8})
+    sl.valtext.set_color('#f5c842')
+    sl.valtext.set_fontsize(8.5)
+    sl.valtext.set_fontfamily('monospace')
+    sliders[kunci] = sl
+
+# Tombol skenario
+y_tombol = 0.18
+ax_t1 = fig.add_axes([X0, y_tombol+0.05, W, 0.038])
+ax_t2 = fig.add_axes([X0, y_tombol,      W, 0.038])
+ax_t3 = fig.add_axes([X0, y_tombol-0.05, W, 0.038])
+
+btn_bebas   = Button(ax_t1, '✓  Skenario R₀ < 1  (Bebas Penyakit)', color='#051508', hovercolor='#0a2510')
+btn_endemik = Button(ax_t2, '⚠  Skenario R₀ > 1  (Endemik)',        color='#150508', hovercolor='#250a10')
+btn_reset   = Button(ax_t3, '↺  Reset ke Parameter Dasar',           color='#0a1020', hovercolor='#1a2540')
+
+btn_bebas.label.set_color('#22c55e');   btn_bebas.label.set_fontsize(8);   btn_bebas.label.set_fontweight('bold')
+btn_endemik.label.set_color('#e74c3c'); btn_endemik.label.set_fontsize(8); btn_endemik.label.set_fontweight('bold')
+btn_reset.label.set_color('#f5c842');   btn_reset.label.set_fontsize(8);   btn_reset.label.set_fontweight('bold')
+
+# Kotak info analitik
+ax_info = fig.add_axes([X0, 0.04, W, 0.10], facecolor='#060d1e')
+ax_info.set_xticks([]); ax_info.set_yticks([])
+for sp in ax_info.spines.values():
+    sp.set_edgecolor('#1a2a45')
+teks_info = ax_info.text(0.5, 0.5, '',
+                          transform=ax_info.transAxes,
+                          ha='center', va='center',
+                          fontsize=8, color='#c0d0e8',
+                          fontfamily='monospace',
+                          multialignment='center')
+
+# Judul
+fig.text(0.5, 0.965, 'Simulasi Interaktif Model SSEIR-SI — Leptospirosis',
+         ha='center', fontsize=14, fontweight='bold', color='#c8d8f0')
+fig.text(0.5, 0.948, 'Geser slider untuk melihat dampak perubahan parameter secara langsung',
+         ha='center', fontsize=9, color='#5a7090')
+
+ax_kiri.text(0.5, 0.97, '⚙  PARAMETER', transform=ax_kiri.transAxes,
+             ha='center', va='top', fontsize=9, fontweight='bold', color='#a0b8d8')
+ax_kiri.text(0.5, 0.93, 'Parameter yang ditetapkan:',
+             transform=ax_kiri.transAxes, ha='center', va='top',
+             fontsize=7.5, color='#4a5a70')
+ax_kiri.text(0.5, 0.90,
+             'Λ_H=10451 · Λ_R=5000 · τ_H=0.05\nν_H=0.118 · θ_H=0.05 · η_H=0.042',
+             transform=ax_kiri.transAxes, ha='center', va='top',
+             fontsize=7, color='#3a4a60', fontfamily='monospace')
+
+# ---------------------------------------------------------------
+# Inisialisasi garis grafik
+# ---------------------------------------------------------------
+garis = {}
+
+def buat_grafik_awal():
+    t, y = jalankan_ode(dict(PARAM_DASAR))
+
+    ax1.set_title('Subpopulasi Manusia: Terpapar, Terinfeksi, Sembuh',
+                  fontsize=9, fontweight='bold', color='#c8d8f0', pad=6)
+    ax1.set_ylabel('Individu', fontsize=8, color='#5a7090')
+    ax1.set_xlabel('Waktu (hari)', fontsize=8, color='#5a7090')
+    garis['E_H'], = ax1.plot(t, y[2], color=WARNA['E_H'], lw=2, label='$E_H$ Terpapar')
+    garis['I_H'], = ax1.plot(t, y[3], color=WARNA['I_H'], lw=2, label='$I_H$ Terinfeksi')
+    garis['R_H'], = ax1.plot(t, y[4], color=WARNA['R_H'], lw=2, label='$R_H$ Sembuh')
+    ax1.legend(fontsize=7.5, loc='upper right', facecolor='#060d1e',
+               edgecolor='#1a2a45', labelcolor='white')
+
+    ax2.set_title('Subpopulasi Tikus: Rentan & Terinfeksi',
+                  fontsize=9, fontweight='bold', color='#c8d8f0', pad=6)
+    ax2.set_ylabel('Individu', fontsize=8, color='#5a7090')
+    ax2.set_xlabel('Waktu (hari)', fontsize=8, color='#5a7090')
+    garis['S_R'], = ax2.plot(t, y[5], color=WARNA['S_R'], lw=2,   label='$S_R$ Tikus rentan')
+    garis['I_R'], = ax2.plot(t, y[6], color=WARNA['I_R'], lw=2.5, label='$I_R$ Tikus terinfeksi')
+    ax2.legend(fontsize=7.5, loc='upper right', facecolor='#060d1e',
+               edgecolor='#1a2a45', labelcolor='white')
+
+    ax3.set_title('Subpopulasi Manusia: PHBS ($S_C$) dan Rentan ($S_H$)',
+                  fontsize=9, fontweight='bold', color='#c8d8f0', pad=6)
+    ax3.set_ylabel('Individu', fontsize=8, color='#5a7090')
+    ax3.set_xlabel('Waktu (hari)', fontsize=8, color='#5a7090')
+    garis['S_C'], = ax3.plot(t, y[0], color=WARNA['S_C'], lw=2, label='$S_C$ PHBS')
+    garis['S_H'], = ax3.plot(t, y[1], color=WARNA['S_H'], lw=2, label='$S_H$ Rentan')
+    ax3.legend(fontsize=7.5, loc='upper right', facecolor='#060d1e',
+               edgecolor='#1a2a45', labelcolor='white')
+
+buat_grafik_awal()
+
+teks_R0 = ax1.text(0.02, 0.97, '', transform=ax1.transAxes,
+                   fontsize=9, fontweight='bold', va='top',
+                   fontfamily='monospace', color='#22c55e')
+
+
+def perbarui(val=None):
+    # Baca nilai slider, sisanya ambil dari PARAM_DASAR
+    p = dict(PARAM_DASAR)
+    for kunci, sl in sliders.items():
+        p[kunci] = sl.val
+
+    t, y = jalankan_ode(p)
+
+    garis['E_H'].set_data(t, y[2])
+    garis['I_H'].set_data(t, y[3])
+    garis['R_H'].set_data(t, y[4])
+    garis['S_R'].set_data(t, y[5])
+    garis['I_R'].set_data(t, y[6])
+    garis['S_C'].set_data(t, y[0])
+    garis['S_H'].set_data(t, y[1])
+
+    for ax in [ax1, ax2, ax3]:
+        ax.relim()
+        ax.autoscale_view()
+        ax.set_xlim(0, T_MAX)
+
+    R0      = hitung_R0(p)
+    lam7    = nilai_eigen_kritis(p)
+    endemik = R0 >= 1
+    _, SH0, SR0 = titik_DFE(p)
+
+    # Warna I_R berubah sesuai status — ini semacam sinyal visual langsung
+    garis['I_R'].set_color('#e74c3c' if endemik else '#22c55e')
+
+    status_str = 'ENDEMIK ⚠' if endemik else 'Bebas Penyakit ✓'
+    warna_status = '#e74c3c' if endemik else '#22c55e'
+
+    teks_R0.set_text(f'R₀ = {R0:.4f}  →  {status_str}')
+    teks_R0.set_color(warna_status)
+
+    ax2.set_title(
+        f'Subpopulasi Tikus   |   R₀ = {R0:.4f}  {"⚠ ENDEMIK" if endemik else "✓ BEBAS PENYAKIT"}',
+        fontsize=9, fontweight='bold', color='#c8d8f0', pad=6
+    )
+
+    # Info analitik — memperlihatkan hubungan slider dengan hasil matematika
+    a1 = p['eta_H'] + p['beta_H'] + p['tau_H']
+    a2 = p['nu_H']  + p['eta_H'] + p['gamma_H']
+    eta_krit = np.sqrt(p['beta_R'] * p['Lambda_R'])
+    isi_info = (
+        f"R₀ = β_R·Λ_R/η_R² = {R0:.4f}\n"
+        f"{'─'*25}\n"
+        f"E⁰: S_H = {SH0:,.0f}\n"
+        f"    S_R = {SR0:,.0f}\n"
+        f"{'─'*25}\n"
+        f"λ₇ = η_R(R₀-1) = {lam7:+.4f}\n"
+        f"  {'< 0 → E⁰ stabil ✓' if lam7 < 0 else '> 0 → E⁰ tak stabil ✗'}\n"
+        f"{'─'*25}\n"
+        f"η_R kritis = {eta_krit:.4f}\n"
+        f"(R₀=1 saat η_R = η_R*)"
+    )
+    teks_info.set_text(isi_info)
+    teks_info.set_color('#22c55e' if not endemik else '#e74c3c')
+
+    fig.canvas.draw_idle()
+
+
+def skenario_bebas(event):
+    # Parameter dasar artikel: eta_R=0.9 → R0≈0.617
+    sliders['eta_R'].set_val(0.90)
+    sliders['beta_R'].set_val(1e-4)
+
+
+def skenario_endemik(event):
+    # Skenario di Bagian 7.2 laporan: eta_R=0.6 → R0≈1.389
+    sliders['eta_R'].set_val(0.60)
+    sliders['beta_R'].set_val(1e-4)
+
+
+def reset_semua(event):
+    nilai_default = {
+        'eta_R': 0.90, 'beta_R': 1e-4, 'kappa':   1e-7,
+        'delta_C': 0.02, 'beta_H': 0.05, 'gamma_H': 0.10,
+    }
+    for k, v in nilai_default.items():
+        sliders[k].set_val(v)
+
+
+btn_bebas.on_clicked(skenario_bebas)
+btn_endemik.on_clicked(skenario_endemik)
+btn_reset.on_clicked(reset_semua)
+
+for sl in sliders.values():
+    sl.on_changed(perbarui)
+
+# Legenda warna di bagian bawah panel kiri
+item_legenda = [
+    Line2D([0], [0], color=WARNA['E_H'], lw=2, label='$E_H$ Terpapar'),
+    Line2D([0], [0], color=WARNA['I_H'], lw=2, label='$I_H$ Terinfeksi'),
+    Line2D([0], [0], color=WARNA['R_H'], lw=2, label='$R_H$ Sembuh'),
+    Line2D([0], [0], color=WARNA['S_C'], lw=2, label='$S_C$ PHBS'),
+    Line2D([0], [0], color=WARNA['S_H'], lw=2, label='$S_H$ Rentan'),
+    Line2D([0], [0], color=WARNA['S_R'], lw=2, label='$S_R$ Tikus rentan'),
+    Line2D([0], [0], color=WARNA['I_R'], lw=2, label='$I_R$ Tikus terinfeksi'),
+]
+ax_kiri.legend(handles=item_legenda, loc='lower center',
+               bbox_to_anchor=(0.5, -0.01), ncol=2,
+               fontsize=7, facecolor='#060d1e',
+               edgecolor='#1a2a45', labelcolor='white')
+
+perbarui()
+plt.show()
+
+
+# ---------------------------------------------------------------
+# BAGIAN 2: Empat skenario perbandingan
+# Ini untuk melengkapi Bagian 7 di laporan
+# ---------------------------------------------------------------
+def plot_multi_skenario():
+    plt.style.use('dark_background')
+    fig2, axes = plt.subplots(2, 2, figsize=(14, 9), facecolor='#070d1e',
+                               gridspec_kw={'hspace': 0.45, 'wspace': 0.32})
+    fig2.suptitle('Perbandingan Empat Skenario — Model SSEIR-SI',
+                  fontsize=13, fontweight='bold', color='#c8d8f0', y=0.97)
+
+    skenario = [
+        # (judul, parameter, warna utama untuk I_H)
+        ('Skenario 1 — Basis (bebas penyakit)\nη_R=0.9',
+         dict(PARAM_DASAR), '#22c55e'),
+
+        ('Skenario 2 — Endemik\nη_R=0.6 → tikus lebih panjang umur',
+         {**PARAM_DASAR, 'eta_R': 0.6}, '#a855f7'),
+
+        ('Skenario 3 — PHBS melemah\nδ_C=0.10, R₀ tidak berubah tapi I_H naik',
+         {**PARAM_DASAR, 'delta_C': 0.10}, '#f59e0b'),
+
+        ('Skenario 4 — Infeksi tinggi\nκ besar + η_R=0.6',
+         {**PARAM_DASAR, 'kappa': 5e-6, 'eta_R': 0.6}, '#e74c3c'),
+    ]
+
+    for ax, (judul, p, warna_IH) in zip(axes.flatten(), skenario):
+        ax.set_facecolor('#0d1a30')
+        for sp in ax.spines.values():
+            sp.set_edgecolor('#1a2a45')
+        ax.grid(True, alpha=0.2, color='#1a2a45')
+
+        t, y = jalankan_ode(p)
+        R0 = hitung_R0(p)
+
+        ax.plot(t, y[2], color='#f59e0b', lw=1.8, label='$E_H$ Terpapar')
+        ax.plot(t, y[3], color=warna_IH,  lw=2.5, label='$I_H$ Terinfeksi')
+        ax.plot(t, y[4], color='#22c55e', lw=1.8, label='$R_H$ Sembuh')
+
+        ax.set_title(judul, fontsize=9, fontweight='bold', color='#c8d8f0', pad=6)
+        ax.set_xlabel('Waktu (hari)', fontsize=8, color='#5a7090')
+        ax.set_ylabel('Individu', fontsize=8, color='#5a7090')
+        ax.tick_params(colors='#5a7090', labelsize=8)
+        ax.set_xlim(0, T_MAX)
+
+        endemik = R0 >= 1
+        warna_r0 = '#e74c3c' if endemik else '#22c55e'
+        label_r0 = f'R₀={R0:.3f}  {"⚠" if endemik else "✓"}'
+        ax.text(0.97, 0.96, label_r0,
+                transform=ax.transAxes, ha='right', va='top',
+                fontsize=8.5, fontweight='bold', color=warna_r0,
+                fontfamily='monospace',
+                bbox=dict(boxstyle='round,pad=0.3', facecolor='#060d1e',
+                          edgecolor=warna_r0, alpha=0.85))
+
+        ax.legend(fontsize=7.5, facecolor='#060d1e',
+                  edgecolor='#1a2a45', labelcolor='white', loc='upper right')
+
+    plt.savefig('multi_skenario_SSEIR_SI.png', dpi=150,
+                bbox_inches='tight', facecolor='#070d1e')
+    print('Gambar disimpan: multi_skenario_SSEIR_SI.png')
+    plt.show()
+
+
+# ---------------------------------------------------------------
+# BAGIAN 3: Kurva R₀ vs η_R
+# Ini yang paling menarik — memperlihatkan secara visual kenapa
+# indeks sensitivitas η_R bernilai -2 (efek kuadratik)
+# ---------------------------------------------------------------
+def plot_kurva_R0_etaR():
+    plt.style.use('dark_background')
+    fig3, (ax_din, ax_r0) = plt.subplots(1, 2, figsize=(14, 6),
+                                           facecolor='#070d1e',
+                                           gridspec_kw={'wspace': 0.35})
+    fig3.suptitle('Pengaruh η_R terhadap Dinamika dan Nilai R₀',
+                  fontsize=12, fontweight='bold', color='#c8d8f0', y=0.97)
+
+    for ax in [ax_din, ax_r0]:
+        ax.set_facecolor('#0d1a30')
+        for sp in ax.spines.values():
+            sp.set_edgecolor('#1a2a45')
+        ax.grid(True, alpha=0.2, color='#1a2a45')
+        ax.tick_params(colors='#5a7090', labelsize=8)
+
+    # Empat nilai η_R yang diuji — sama seperti di laporan
+    nilai_etaR  = [0.90, 0.60, 0.30, 0.10]
+    warna_etaR  = ['#22c55e', '#a855f7', '#f59e0b', '#e74c3c']
+    titik_R0    = []
+
+    for eta_R, clr in zip(nilai_etaR, warna_etaR):
+        p  = {**PARAM_DASAR, 'eta_R': eta_R}
+        R0 = hitung_R0(p)
+        t, y = jalankan_ode(p)
+
+        ax_din.plot(t, y[3], color=clr, lw=2,
+                   label=f'η_R={eta_R:.2f}  (R₀={R0:.2f})')
+        titik_R0.append((eta_R, R0, clr))
+
+    ax_din.set_title('Dinamika $I_H$ untuk Berbagai Nilai $\\eta_R$',
+                     fontsize=10, fontweight='bold', color='#c8d8f0', pad=6)
+    ax_din.set_xlabel('Waktu (hari)', fontsize=9, color='#5a7090')
+    ax_din.set_ylabel('$I_H$ — Manusia Terinfeksi', fontsize=9, color='#5a7090')
+    ax_din.legend(fontsize=8, facecolor='#060d1e', edgecolor='#1a2a45',
+                  labelcolor='white', loc='upper right')
+    ax_din.set_xlim(0, T_MAX)
+
+    # Kurva R₀ = beta_R * Lambda_R / eta_R^2 — kurva hiperbolik
+    # Tampak jelas kenapa sensitivitas terhadap eta_R itu kuadratik
+    eta_range = np.linspace(0.05, 1.5, 400)
+    R0_range  = [hitung_R0({**PARAM_DASAR, 'eta_R': e}) for e in eta_range]
+
+    ax_r0.plot(eta_range, R0_range, color='#38bdf8', lw=2.5,
+               label=r'$\mathcal{R}_0 = \beta_R \Lambda_R / \eta_R^2$')
+    ax_r0.axhline(1.0, color='#e74c3c', lw=1.8, ls='--',
+                  label='Ambang batas $\\mathcal{R}_0 = 1$')
+    ax_r0.fill_between(eta_range, 0, 1,
+                       alpha=0.12, color='#22c55e', label='Zona bebas penyakit')
+    ax_r0.fill_between(eta_range,
+                       [max(1, r) for r in R0_range], 1,
+                       alpha=0.10, color='#e74c3c', label='Zona endemik')
+
+    for eta_R, R0, clr in titik_R0:
+        ax_r0.scatter(eta_R, R0, color=clr, s=80, zorder=5)
+        ax_r0.annotate(
+            f'η_R={eta_R}\nR₀={R0:.2f}',
+            xy=(eta_R, R0), xytext=(eta_R + 0.05, R0 + 0.18),
+            fontsize=7, color=clr, fontweight='bold',
+            arrowprops=dict(arrowstyle='->', color=clr, lw=0.8)
+        )
+
+    # Garis η_R* — nilai kritis di mana R₀ tepat sama dengan 1
+    eta_krit = np.sqrt(PARAM_DASAR['beta_R'] * PARAM_DASAR['Lambda_R'])
+    ax_r0.axvline(eta_krit, color='#f5c842', lw=1.5, ls=':',
+                  label=f'$\\eta_R^*$ = {eta_krit:.4f}')
+    ax_r0.text(eta_krit + 0.03, 0.2,
+               f'η_R* = {eta_krit:.4f}\n(titik kritis R₀=1)',
+               fontsize=7.5, color='#f5c842', fontweight='bold')
+
+    ax_r0.set_title('$\\mathcal{R}_0$ sebagai Fungsi $\\eta_R$',
+                    fontsize=10, fontweight='bold', color='#c8d8f0', pad=6)
+    ax_r0.set_xlabel('$\\eta_R$ — Laju Kematian Alami Tikus', fontsize=9, color='#5a7090')
+    ax_r0.set_ylabel('$\\mathcal{R}_0$', fontsize=9, color='#5a7090')
+    ax_r0.legend(fontsize=8, facecolor='#060d1e', edgecolor='#1a2a45', labelcolor='white')
+    ax_r0.set_xlim(0.05, 1.5)
+    ax_r0.set_ylim(0, 5.5)
+
+    plt.savefig('kurva_R0_etaR.png', dpi=150, bbox_inches='tight', facecolor='#070d1e')
+    print('Gambar disimpan: kurva_R0_etaR.png')
+    plt.show()
+
+
+# ---------------------------------------------------------------
+# Verifikasi hasil analitik — sekadar memastikan kode konsisten
+# dengan hitungan tangan di laporan
+# ---------------------------------------------------------------
+def cetak_verifikasi():
+    p  = dict(PARAM_DASAR)
+    a1 = p['eta_H'] + p['beta_H'] + p['tau_H']
+    a2 = p['nu_H']  + p['eta_H'] + p['gamma_H']
+    a3 = p['eta_H'] + p['theta_H']
+    a4 = p['eta_H'] + p['delta_C']
+    R0 = hitung_R0(p)
+    SC0, SH0, SR0 = titik_DFE(p)
+    eta_krit = np.sqrt(p['beta_R'] * p['Lambda_R'])
+
+    print("=" * 58)
+    print("  Verifikasi Hasil Analitik — Model SSEIR-SI")
+    print("=" * 58)
+    print(f"\nKonstanta komposit (notasi di laporan):")
+    print(f"  a₁ = {a1:.4f}   a₂ = {a2:.4f}")
+    print(f"  a₃ = {a3:.4f}   a₄ = {a4:.4f}")
+
+    print(f"\nTitik kesetimbangan bebas penyakit (E⁰):")
+    print(f"  S_C⁰ = {SC0:,.1f}")
+    print(f"  S_H⁰ = {SH0:,.1f}")
+    print(f"  S_R⁰ = {SR0:,.1f}")
+    print(f"  (E_H, I_H, R_H, I_R) = (0, 0, 0, 0)")
+
+    print(f"\nBilangan reproduksi dasar:")
+    print(f"  R₀ = β_R·Λ_R / η_R² = {p['beta_R']}×{p['Lambda_R']} / {p['eta_R']}²")
+    print(f"     = {R0:.6f}  → {'Bebas penyakit ✓' if R0 < 1 else 'Endemik ⚠'}")
+
+    # Tujuh nilai eigen — konsisten dengan Tabel 5 di laporan
+    eigen_label = [
+        ('λ₁ = η_R(R₀-1)',  p['eta_R']*(R0-1)),
+        ('λ₂ = -η_R',       -p['eta_R']),
+        ('λ₃ = -a₁',        -a1),
+        ('λ₄ = -a₂',        -a2),
+        ('λ₅ = -a₃',        -a3),
+        ('λ₆ = -η_H',       -p['eta_H']),
+        ('λ₇ = -a₄',        -a4),
+    ]
+    print(f"\nNilai eigen J(E⁰):")
+    for label, val in eigen_label:
+        tanda = '✓' if val < 0 else '✗ POSITIF — E⁰ tidak stabil!'
+        print(f"  {label:<22} = {val:+.5f}   {tanda}")
+
+    print(f"\nAnalisis kritis η_R:")
+    print(f"  η_R* = √(β_R·Λ_R) = {eta_krit:.4f}")
+    print(f"  Kondisi bebas penyakit: η_R > η_R* = {eta_krit:.4f}")
+    print(f"  Parameter saat ini: η_R = {p['eta_R']} {'> η_R* ✓' if p['eta_R'] > eta_krit else '< η_R* ⚠'}")
+    print(f"\n  Skenario endemik (η_R=0.6): R₀ = {hitung_R0({**p, 'eta_R':0.6}):.4f}")
+    print("=" * 58)
+
+
+# ---------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------
+if __name__ == '__main__':
+    cetak_verifikasi()
+
+    # Simulasi interaktif sudah berjalan di atas (plt.show() pertama)
+    # Setelah ditutup, lanjut ke grafik berikutnya
+
+    print("\nMembuka grafik perbandingan skenario...")
+    plot_multi_skenario()
+
+    print("\nMembuka kurva R₀ vs η_R...")
+    plot_kurva_R0_etaR()
+
+    print("\nSelesai.")
